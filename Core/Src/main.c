@@ -43,6 +43,7 @@
 #include <string.h>
 #include "math.h"
 #include "queue.h"
+#include "meteo.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -91,7 +92,7 @@ int main(void)
   /* MCU Configuration--------------------------------------------------------*/
 
   /* Reset of all peripherals, Initializes the Flash interface and the Systick. */
-   HAL_Init();
+  HAL_Init();
 
   /* USER CODE BEGIN Init */
 
@@ -126,6 +127,15 @@ int main(void)
   MX_UART7_Init();
   MX_CRC_Init();
   /* USER CODE BEGIN 2 */
+  {
+    const char *boot = "[BOOT] main init OK (NETPATCH-2026-05-11)\r\n";
+    HAL_UART_Transmit(&huart1, (uint8_t*)boot, (uint16_t)strlen(boot), 100);
+  }
+
+  /* Force un etat non nul des le boot pour valider le firmware charge. */
+  g_owm_diag_stage = 1u;
+  g_owm_diag_err = 0;
+
   /* Initialisation LCD */
     BSP_LCD_Init();
     BSP_LCD_LayerDefaultInit(0, LCD_FB_START_ADDRESS);

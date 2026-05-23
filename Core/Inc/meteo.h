@@ -17,10 +17,15 @@
 /* ═══════════════════════════════════════════════════════════════════════════
  *  Configuration
  * ═══════════════════════════════════════════════════════════════════════════ */
-#define OWM_API_KEY       "VOTRE_CLE_API_ICI"   /* ← à remplacer            */
+#define OWM_API_KEY       "05cc225633cb67a5b731156d05d4c31f"   /* ← à remplacer            */
 #define OWM_CITY          "Paris,fr"             /* Ville ciblée             */
 #define OWM_HOST          "api.openweathermap.org"
 #define OWM_PORT          80
+/* Proxy HTTP sur le PC – contourne les limitations ICS Windows.
+ * Lance proxy_owm.py sur le PC avant de démarrer la carte.
+ * La STM32 se connecte en TCP LOCAL au PC, le PC relaie vers OWM. */
+#define OWM_PROXY_HOST    "192.168.137.1"        /* IP PC (passerelle ICS)   */
+#define OWM_PROXY_PORT    8080                   /* Port du proxy Python     */
 #define OWM_REFRESH_MS    600000UL               /* Rafraîchissement 10 min  */
 #define OWM_FORECAST_CNT  32                     /* Créneaux 3h (≈4 jours)   */
 
@@ -57,6 +62,10 @@ typedef struct {
  * ═══════════════════════════════════════════════════════════════════════════ */
 extern OWM_Data_t g_owm_data;
 
+/* Dernier etat de diagnostic reseau (mis a jour dans meteo.c) */
+extern volatile uint8_t g_owm_diag_stage;
+extern volatile int32_t g_owm_diag_err;
+
 /* ═══════════════════════════════════════════════════════════════════════════
  *  Prototypes publics
  * ═══════════════════════════════════════════════════════════════════════════ */
@@ -72,5 +81,11 @@ void TaskMeteo_fn(void const *argument);
  *        ⚠ Appeler depuis freertos.c sous protection MutexLCD.
  */
 void Meteo_DisplayForecast(void);
+
+/**
+ * @brief Affiche l'etat de connexion/recuperation meteo dans la zone basse.
+ *        Utilise quand g_owm_data.valid == 0.
+ */
+void Meteo_DisplayStatus(void);
 
 #endif /* INC_METEO_H_ */

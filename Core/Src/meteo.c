@@ -1,58 +1,38 @@
-/**
- ******************************************************************************
- * @file    meteo.c
- * @brief   Récupération et affichage météo via OpenWeatherMap API
- *          Plateforme : STM32F746G-Discovery  |  FreeRTOS + LwIP (netconn)
- *
- * ─────────────────────────────────────────────────────────────────────────
- * FONCTIONNEMENT
- * ─────────────────────────────────────────────────────────────────────────
- *  1. TaskMeteo_fn attend 10 s que LwIP soit prêt (initialisé par TaskHeartbeat)
- *  2. Toutes les OWM_REFRESH_MS ms :
- *       a. Résolution DNS de api.openweathermap.org
- *       b. Connexion TCP port 80 + requête HTTP GET
- *       c. Réception + parsing JSON minimaliste
- *       d. Mise à jour de g_owm_data (variable globale)
- *  3. TaskDisplay_fn dans freertos.c appelle Meteo_DisplayForecast()
- *     qui dessine la zone basse de l'écran (y = 162..272).
- *
- * ─────────────────────────────────────────────────────────────────────────
- * ENDPOINT UTILISÉ
- * ─────────────────────────────────────────────────────────────────────────
- *  GET /data/2.5/forecast?q=<CITY>&appid=<KEY>&units=metric&cnt=32
- *
- *  Réponse JSON :
- *    { "list": [ { "main":{temp, feels_like, temp_min, temp_max, humidity},
- *                  "weather":[{description, icon}],
- *                  "dt_txt":"YYYY-MM-DD HH:MM:SS" }, … ],
- *      "city": { "name":"Paris" } }
- ******************************************************************************
- */
+
 
 #include "meteo.h"
-#include "lwip/api.h"        /* netconn_new / netconn_connect / netconn_recv */
-#include "lwip/dns.h"        /* netconn_gethostbyname                        */
+#include "lwip/api.h"
+#include "lwip/dns.h"
+#include "lwip/netif.h"
+#include "lwip/ip4_addr.h"
 #include "stm32746g_discovery_lcd.h"
+#include "usart.h"
 #include "cmsis_os.h"
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
 
 /* ═══════════════════════════════════════════════════════════════════════════
- *  Buffer de réception HTTP  (corps JSON ≈ 6–8 Ko pour 32 créneaux)
+ *  Buffer de réception HTTP 
  * ═══════════════════════════════════════════════════════════════════════════ */
 #define RECV_BUF_SIZE  10240u
 static char recv_buf[RECV_BUF_SIZE];
 
-/* IP v4 de api.openweathermap.org figee pour eviter les dependances DNS netconn */
-#define OWM_HOST_IP0   188u
-#define OWM_HOST_IP1   166u
-#define OWM_HOST_IP2   247u
-#define OWM_HOST_IP3   6u
+/* IP v4 de api.openweathermap.org (verifiee le 2026-05-11 via DNS) */
+#define OWM_HOST_IP0   176u
+#define OWM_HOST_IP1   9u
+#define OWM_HOST_IP2   23u
+#define OWM_HOST_IP3   98u
+
+/* Delai max d'attente DHCP (ms) */
+#define DHCP_WAIT_MS   20000u
+
+/* Code diagnostic interne: cle API non configuree */
+#define OWM_ERR_API_KEY_PLACEHOLDER  (-9)
 
 /* ═══════════════════════════════════════════════════════════════════════════
  *  Constantes d'affichage
- *  (identiques aux définitions de freertos.c pour cohérence visuelle)
+ *
  * ═══════════════════════════════════════════════════════════════════════════ */
 #define ZONE_Y        162u   /* Haut de la zone prévisions (= GRF_Y0)       */
 #define ZONE_H        110u   /* Hauteur (272 - 162)                          */
@@ -76,20 +56,14 @@ static char recv_buf[RECV_BUF_SIZE];
  *  Variable globale partagée avec freertos.c
  * ═══════════════════════════════════════════════════════════════════════════ */
 OWM_Data_t g_owm_data = { .valid = 0 };
+volatile uint8_t g_owm_diag_stage = 1u;
+volatile int32_t g_owm_diag_err = 0;
 
 /* ═══════════════════════════════════════════════════════════════════════════
  *  SECTION 1 — Helpers JSON minimalistes
- *  Pas de bibliothèque externe : on cherche les clés à la main avec strstr.
  * ═══════════════════════════════════════════════════════════════════════════ */
 
-/**
- * @brief  Extrait la valeur d'une clé JSON de type chaîne : "key":"valeur"
- * @param  json   : pointeur dans le JSON à parcourir
- * @param  key    : nom de la clé recherchée
- * @param  out    : buffer de sortie
- * @param  outlen : taille max du buffer
- * @return Pointeur juste après la valeur trouvée, ou NULL si non trouvé
- */
+
 static const char *json_str(const char *json, const char *key,
                               char *out, int outlen)
 {
@@ -105,11 +79,7 @@ static const char *json_str(const char *json, const char *key,
     return p;
 }
 
-/**
- * @brief  Extrait la valeur d'une clé JSON numérique : "key":nombre
- *         Renvoie la valeur arrondie en entier 16 bits signé.
- * @return 1 si trouvé, 0 sinon
- */
+
 static int json_int(const char *json, const char *key, int16_t *out)
 {
     char pat[64];
@@ -127,26 +97,24 @@ static int json_int(const char *json, const char *key, int16_t *out)
  *  SECTION 2 — Requête HTTP GET
  * ═══════════════════════════════════════════════════════════════════════════ */
 
-/**
- * @brief  Envoie un GET HTTP à OWM_HOST, stocke la réponse dans recv_buf.
- * @param  path : chemin + paramètres (ex : "/data/2.5/forecast?...")
- * @return Pointeur sur le corps JSON (après \r\n\r\n), ou NULL si erreur
- */
+
 static char *http_get_owm(const char *path)
 {
-    ip_addr_t server_ip;
-    IP4_ADDR(ip_2_ip4(&server_ip), OWM_HOST_IP0, OWM_HOST_IP1, OWM_HOST_IP2, OWM_HOST_IP3);
 
-    /* ── 2. Connexion TCP ── */
+    ip_addr_t proxy_ip;
+    IP4_ADDR(ip_2_ip4(&proxy_ip), 192u, 168u, 137u, 1u);
+
     struct netconn *conn = netconn_new(NETCONN_TCP);
     if (!conn) return NULL;
 
-    if (netconn_connect(conn, &server_ip, OWM_PORT) != ERR_OK) {
+    netconn_set_recvtimeout(conn, 7000);
+
+    if (netconn_connect(conn, &proxy_ip, OWM_PROXY_PORT) != ERR_OK) {
         netconn_delete(conn);
         return NULL;
     }
 
-    /* ── 3. Requête HTTP/1.0 (connection close → pas de chunked transfer) ── */
+    /* ── 3. Requête HTTP/1.0  ── */
     char req[512];
     snprintf(req, sizeof(req),
              "GET %s HTTP/1.0\r\n"
@@ -175,7 +143,7 @@ static char *http_get_owm(const char *path)
     netconn_close(conn);
     netconn_delete(conn);
 
-    /* ── 5. Localise le corps JSON (après les en-têtes HTTP) ── */
+    /* ── 5. Localise le corps JSON── */
     char *body = strstr(recv_buf, "\r\n\r\n");
     if (!body) return NULL;
     return body + 4;
@@ -185,10 +153,7 @@ static char *http_get_owm(const char *path)
  *  SECTION 3 — Parsing JSON
  * ═══════════════════════════════════════════════════════════════════════════ */
 
-/**
- * @brief  Calcule le jour de la semaine (0=Dim … 6=Sam)
- *         Formule de Tomohiko Sakamoto.
- */
+
 static int day_of_week(int y, int m, int d)
 {
     static const int t[] = {0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4};
@@ -196,17 +161,14 @@ static int day_of_week(int y, int m, int d)
     return (y + y/4 - y/100 + y/400 + t[m - 1] + d) % 7;
 }
 
-/**
- * @brief  Parse la réponse JSON du endpoint /forecast et remplit g_owm_data.
- * @param  json : pointeur sur le corps JSON (après les en-têtes HTTP)
- */
+
 static void parse_forecast(const char *json)
 {
     static const char *jours[] = {"Dim","Lun","Mar","Mer","Jeu","Ven","Sam"};
 
     if (!json) return;
 
-    /* ── Nom de la ville (bloc "city":{"name":…}) ── */
+    /* ── Nom de la ville  ── */
     const char *city_blk = strstr(json, "\"city\":");
     if (city_blk)
         json_str(city_blk, "name", g_owm_data.city, sizeof(g_owm_data.city));
@@ -242,16 +204,15 @@ static void parse_forecast(const char *json)
     }
 
     /* ── Prévisions 3 jours : on cherche les créneaux à "12:00:00" ── */
-    /*   Un créneau à midi est représentatif de la journée.            */
     int day_idx = 0;
     const char *ptr = list_start;
 
     while (day_idx < 3) {
-        /* Cherche le prochain "12:00:00" dans dt_txt */
+    
         const char *noon_str = strstr(ptr, "12:00:00");
         if (!noon_str) break;
 
-        /* Remonte au "dt_txt" juste avant ce "12:00:00" */
+       
         const char *entry_dt = NULL;
         const char *scan = ptr;
         while (1) {
@@ -319,12 +280,6 @@ static void parse_forecast(const char *json)
  *    09/10 = pluie       11 = orage          13 = neige   50 = brume
  * ═══════════════════════════════════════════════════════════════════════════ */
 
-/**
- * @brief  Dessine une icône météo 24×20 px au point (x, y) haut-gauche.
- * @param  x, y      : position sur l'écran
- * @param  icon_code : code OWM ("01d", "10d", …)
- * @param  col       : couleur principale
- */
 static void draw_icon(uint16_t x, uint16_t y,
                        const char *icon_code, uint32_t col)
 {
@@ -409,22 +364,6 @@ static void draw_icon(uint16_t x, uint16_t y,
  *  SECTION 5 — Affichage LCD
  * ═══════════════════════════════════════════════════════════════════════════ */
 
-/**
- * @brief  Dessine la zone prévisions (y=162..272) avec les données OWM.
- *
- *  Disposition :
- *   y=162 ┌──────────────────── METEO INTERNET : Paris ───────────────────┐
- *   y=175 │ Actuel: 18°C   Ressenti: 15°C                                 │
- *   y=188 │ Description courante  Hum: 65%                                │
- *   y=202 ├───────────────────────────────────────────────────────────────┤
- *         │   Lun 21/04    │   Mar 22/04    │   Mer 23/04                 │
- *         │   [icône]      │   [icône]      │   [icône]                   │
- *         │   12 / 20 °C   │   10 / 17 °C   │   8 / 14 °C                │
- *         │   nuageux      │   pluie légère  │   ensoleillé               │
- *   y=272 └───────────────────────────────────────────────────────────────┘
- *
- * ⚠ Appeler sous protection MutexLCD depuis TaskDisplay_fn (freertos.c).
- */
 void Meteo_DisplayForecast(void)
 {
     char txt[40];
@@ -497,22 +436,297 @@ void Meteo_DisplayForecast(void)
     }
 }
 
+void Meteo_DisplayStatus(void)
+{
+    char txt[64];
+    const char *step_txt = "Attente initialisation";
+
+    switch (g_owm_diag_stage) {
+        case 0:  step_txt = "Init tache meteo"; break;
+        case 1:  step_txt = "LwIP/netif"; break;
+        case 2:  step_txt = "Lien Ethernet"; break;
+        case 3:  step_txt = "Adresse IP (DHCP)"; break;
+        case 4:  step_txt = "Connexion TCP OWM"; break;
+        case 5:  step_txt = "Requete HTTP"; break;
+        case 6:  step_txt = "Diagnostic termine"; break;
+        case 7:  step_txt = "Recuperation forecast"; break;
+        case 8:  step_txt = "Forecast valide"; break;
+        case 9:  step_txt = "JSON invalide/API"; break;
+        default: step_txt = "Etat inconnu"; break;
+    }
+
+    BSP_LCD_SetTextColor(ZONE_BG);
+    BSP_LCD_FillRect(0, ZONE_Y, LCD_W_PX, ZONE_H);
+    BSP_LCD_SetBackColor(ZONE_BG);
+
+    BSP_LCD_SetFont(&Font12);
+    BSP_LCD_SetTextColor(C_TITLE);
+    BSP_LCD_DisplayStringAt(0, ZONE_Y + 1, (uint8_t *)"  METEO INTERNET - ETAT", LEFT_MODE);
+
+    BSP_LCD_SetTextColor(C_SEP);
+    BSP_LCD_DrawHLine(0, ZONE_Y + 13, LCD_W_PX);
+
+    BSP_LCD_SetTextColor(C_FEELS);
+    snprintf(txt, sizeof(txt), " Etape: %u (%s)", (unsigned)g_owm_diag_stage, step_txt);
+    BSP_LCD_DisplayStringAt(0, ZONE_Y + 18, (uint8_t *)txt, LEFT_MODE);
+
+    BSP_LCD_SetTextColor((g_owm_diag_err == 0) ? C_DAY : C_CURR);
+    snprintf(txt, sizeof(txt), " Code: %ld", (long)g_owm_diag_err);
+    BSP_LCD_DisplayStringAt(0, ZONE_Y + 33, (uint8_t *)txt, LEFT_MODE);
+
+    BSP_LCD_SetTextColor(C_DESC);
+    BSP_LCD_DisplayStringAt(0, ZONE_Y + 50,
+                            (uint8_t *)" Voir COM16 (traces [DIAG]/[RUN]) pour le detail.",
+                            LEFT_MODE);
+
+    BSP_LCD_SetTextColor(C_TEMP);
+    if (g_owm_diag_err == OWM_ERR_API_KEY_PLACEHOLDER) {
+        BSP_LCD_DisplayStringAt(0, ZONE_Y + 72,
+                                (uint8_t *)" Cle API absente: editer OWM_API_KEY dans meteo.h",
+                                LEFT_MODE);
+    } else {
+        BSP_LCD_DisplayStringAt(0, ZONE_Y + 72,
+                                (uint8_t *)" Si code HTTP=401: renseigner OWM_API_KEY dans meteo.h",
+                                LEFT_MODE);
+    }
+}
+
 /* ═══════════════════════════════════════════════════════════════════════════
- *  SECTION 6 — Tâche FreeRTOS
+ *  SECTION 6 — Diagnostic réseau + Tâche FreeRTOS
  * ═══════════════════════════════════════════════════════════════════════════ */
 
+/* Variable globale : 1 pendant le diagnostic pour bloquer TaskDisplay sur la zone basse */
+volatile uint8_t g_diag_running = 0;
+
+/* ── Couleurs diagnostic ── */
+#define C_DIAG_OK    0xFF69F0AEu
+#define C_DIAG_ERR   0xFFFF5252u
+#define C_DIAG_WARN  0xFFFFD740u
+#define C_DIAG_INFO  0xFF00D4FFu
+#define DIAG_BG      0xFF101010u
+
+#define DIAG_Y       162u
+#define DIAG_H       110u
+#define DIAG_LINE_H   13u
+
+/* UART1 = ST-Link VCP */
+extern UART_HandleTypeDef huart1;
+
+/* Mutex LCD partagé avec freertos.c */
+extern osMutexId MutexLCDHandle;
+
+/* ── Envoi UART (ST-Link VCP 115200) ── */
+static void diag_uart(const char *msg)
+{
+    char buf[128];
+    int len = snprintf(buf, sizeof(buf), "[DIAG] %s\r\n", msg);
+    if (len > 0)
+        HAL_UART_Transmit(&huart1, (uint8_t *)buf, (uint16_t)len, 100);
+}
+
+/* ── Écriture LCD directe  ── */
+static uint8_t diag_line_idx = 0;
+
+static void diag_lcd(const char *msg, uint32_t color)
+{
+    uint16_t y = DIAG_Y + 2u + (uint16_t)(diag_line_idx * DIAG_LINE_H);
+    if (y + DIAG_LINE_H > 272u) return;   /* débordement écran */
+
+    /* Force layer 0 et état LCD cohérent */
+    BSP_LCD_SelectLayer(0);
+    BSP_LCD_SetTextColor(DIAG_BG);
+    BSP_LCD_FillRect(0, (uint16_t)y, 480u, DIAG_LINE_H);
+    BSP_LCD_SetFont(&Font12);
+    BSP_LCD_SetBackColor(DIAG_BG);
+    BSP_LCD_SetTextColor(color);
+    BSP_LCD_DisplayStringAt(4u, y, (uint8_t *)msg, LEFT_MODE);
+
+    diag_line_idx++;
+}
+
+/* Combiné UART + LCD */
+static void diag_print(const char *msg, uint32_t color)
+{
+    diag_uart(msg);
+    diag_lcd(msg, color);
+}
+
 /**
- * @brief  Tâche principale météo.
- *         Récupère les données OWM toutes les OWM_REFRESH_MS ms.
- *         Stack conseillée : 2048 mots (buffer HTTP + JSON parsing).
+ * @brief  Diagnostic réseau complet.
  */
+static void Net_Diagnose(void)
+{
+    g_diag_running = 1;
+    g_owm_diag_stage = 1u;
+    g_owm_diag_err = 0;
+    diag_line_idx  = 0;
+
+    char txt[100];
+
+    /* ── Efface toute la zone basse (fond sombre pour contraste) ── */
+    BSP_LCD_SelectLayer(0);
+    BSP_LCD_SetTextColor(DIAG_BG);
+    BSP_LCD_FillRect(0u, DIAG_Y, 480u, DIAG_H);
+
+    /* Barre de titre colorée bien visible */
+    BSP_LCD_SetTextColor(C_DIAG_INFO);
+    BSP_LCD_FillRect(0u, DIAG_Y, 480u, DIAG_LINE_H);
+    BSP_LCD_SetBackColor(C_DIAG_INFO);
+    BSP_LCD_SetFont(&Font12);
+    BSP_LCD_SetTextColor(0xFF000000u);
+    BSP_LCD_DisplayStringAt(4u, DIAG_Y + 1u,
+                            (uint8_t *)"=== DIAGNOSTIC RESEAU ===", LEFT_MODE);
+    diag_line_idx = 1;   /* saute la ligne titre */
+
+    diag_uart("=== DIAGNOSTIC RESEAU ===");
+
+    osDelay(200);   /* laisser le temps au LCD de rendre */
+
+    /* ── ETAPE 1 : lien physique ── */
+    struct netif *nif = netif_list;
+    if (!nif) {
+        g_owm_diag_stage = 1u;
+        g_owm_diag_err = -1;
+        diag_print("[1] ERREUR: netif_list NULL (LwIP non init)", C_DIAG_ERR);
+        goto end;
+    }
+
+    g_owm_diag_stage = 2u;
+    if (netif_is_link_up(nif)) {
+        diag_print("[1] Lien ETH: UP  OK", C_DIAG_OK);
+    } else {
+        g_owm_diag_err = -2;
+        diag_print("[1] Lien ETH: DOWN (verif cable!)", C_DIAG_ERR);
+    }
+
+    /* ── ETAPE 2 : adresse IP ── */
+    g_owm_diag_stage = 3u;
+    ip4_addr_t ip = *netif_ip4_addr(nif);
+    uint32_t waited = 0u;
+    while (ip4_addr_isany_val(ip) && (waited < DHCP_WAIT_MS)) {
+        if ((waited % 5000u) == 0u) {
+            snprintf(txt, sizeof(txt), "[2] DHCP en cours... %lus", (unsigned long)(waited / 1000u));
+            diag_print(txt, C_DIAG_WARN);
+        }
+        osDelay(500u);
+        waited += 500u;
+        ip = *netif_ip4_addr(nif);
+    }
+
+    if (ip4_addr_isany_val(ip)) {
+        g_owm_diag_err = -3;
+        diag_print("[2] IP: 0.0.0.0  -> DHCP timeout", C_DIAG_WARN);
+    } else {
+        snprintf(txt, sizeof(txt), "[2] IP: %lu.%lu.%lu.%lu  OK",
+                 ip.addr & 0xFFu, (ip.addr >> 8) & 0xFFu,
+                 (ip.addr >> 16) & 0xFFu, (ip.addr >> 24) & 0xFFu);
+        diag_print(txt, C_DIAG_OK);
+    }
+
+    /* Passerelle */
+    ip4_addr_t gw = *netif_ip4_gw(nif);
+    snprintf(txt, sizeof(txt), "    GW: %lu.%lu.%lu.%lu",
+             gw.addr & 0xFFu, (gw.addr >> 8) & 0xFFu,
+             (gw.addr >> 16) & 0xFFu, (gw.addr >> 24) & 0xFFu);
+    diag_print(txt, ip4_addr_isany_val(gw) ? C_DIAG_WARN : C_DIAG_INFO);
+
+    /* ── ETAPE 3 : connexion TCP vers le proxy local ── */
+    {
+        g_owm_diag_stage = 4u;
+        ip_addr_t srv;
+        IP4_ADDR(ip_2_ip4(&srv), 192u, 168u, 137u, 1u);
+
+        diag_print("[3] TCP: connexion proxy 192.168.137.1:8080...", C_DIAG_WARN);
+
+        struct netconn *conn = netconn_new(NETCONN_TCP);
+        if (!conn) {
+            g_owm_diag_err = -4;
+            diag_print("[3] TCP: pas de socket libre", C_DIAG_ERR);
+        } else {
+            netconn_set_recvtimeout(conn, 5000);
+            err_t e = netconn_connect(conn, &srv, OWM_PROXY_PORT);
+            if (e == ERR_OK) {
+                diag_print("[3] TCP proxy:8080 OK", C_DIAG_OK);
+
+                /* ── ETAPE 4 : HTTP ── */
+                g_owm_diag_stage = 5u;
+                const char *req =
+                    "GET /data/2.5/weather?q=Paris&appid=test HTTP/1.0\r\n"
+                    "Host: api.openweathermap.org\r\n"
+                    "Connection: close\r\n\r\n";
+                e = netconn_write(conn, req, strlen(req), NETCONN_COPY);
+                if (e != ERR_OK) {
+                    g_owm_diag_err = (int32_t)e;
+                    diag_print("[4] HTTP write: ERREUR", C_DIAG_ERR);
+                } else {
+                    struct netbuf *nbuf = NULL;
+                    e = netconn_recv(conn, &nbuf);
+                    if (e == ERR_OK && nbuf) {
+                        void *data; u16_t len;
+                        netbuf_data(nbuf, &data, &len);
+                        char resp[65] = {0};
+                        uint16_t cp = (len < 64u) ? len : 64u;
+                        memcpy(resp, data, cp);
+                        char *nl = strchr(resp, '\r');
+                        if (nl) *nl = '\0';
+                        snprintf(txt, sizeof(txt), "[4] %s", resp);
+                        if (strstr(resp, "200")) {
+                            g_owm_diag_err = 200;
+                            diag_print(txt, C_DIAG_OK);
+                        } else if (strstr(resp, "401")) {
+                            g_owm_diag_err = 401;
+                            diag_print(txt, C_DIAG_WARN);
+                        } else {
+                            g_owm_diag_err = -5;
+                            diag_print(txt, C_DIAG_WARN);
+                        }
+                        netbuf_delete(nbuf);
+                    } else {
+                        g_owm_diag_err = -6;
+                        diag_print("[4] HTTP: timeout (pas de reponse)", C_DIAG_ERR);
+                    }
+                }
+            } else {
+                g_owm_diag_err = (int32_t)e;
+                snprintf(txt, sizeof(txt), "[3] TCP ECHEC err=%d (proxy pas lance?)", (int)e);
+                diag_print(txt, C_DIAG_ERR);
+            }
+            netconn_close(conn);
+            netconn_delete(conn);
+        }
+    }
+
+end:
+    g_owm_diag_stage = 6u;
+    diag_print(">> Diag termine. Reprise dans 5s...", C_DIAG_INFO);
+    osDelay(5000);
+    g_diag_running = 0;
+}
+
+
 void TaskMeteo_fn(void const *argument)
 {
+    g_owm_diag_stage = 1u;
+    g_owm_diag_err = 0;
+    diag_uart("TaskMeteo demarree");
+
     /*
-     * Attente de 10 s : laisse le temps à TaskHeartbeat d'appeler
-     * MX_LWIP_Init() et à l'interface Ethernet d'obtenir son adresse IP.
+     * Attente initiale : laisse le temps a TaskHeartbeat d'appeler MX_LWIP_Init().
      */
-    osDelay(10000);
+    {
+        char tmp[64];
+        for (int w = 0; w < 4; w++) {
+            snprintf(tmp, sizeof(tmp), "TaskMeteo: attente LwIP... %d/4", w + 1);
+            diag_uart(tmp);
+            osDelay(500);
+        }
+    }
+
+    g_owm_diag_stage = 2u;
+
+
+    /* ── DIAGNOSTIC RESEAU (s'affiche sur l'écran pendant ~30 s) ── */
+    Net_Diagnose();
 
     /* Construit le chemin de la requête une seule fois */
     char path[256];
@@ -522,10 +736,47 @@ void TaskMeteo_fn(void const *argument)
 
     for (;;) {
         /* ── Récupère et parse la réponse HTTP ── */
+        g_owm_diag_stage = 7u;
+
+        /* Trace UART permanente pour suivi sans terminal qui défile */
+        {
+            char hb[80];
+            snprintf(hb, sizeof(hb),
+                     "[METEO] stage=%u err=%ld valid=%u – tentative requete OWM\r\n",
+                     (unsigned)g_owm_diag_stage, (long)g_owm_diag_err,
+                     (unsigned)g_owm_data.valid);
+            HAL_UART_Transmit(&huart1, (uint8_t *)hb, (uint16_t)strlen(hb), 200);
+        }
+
         char *json = http_get_owm(path);
         if (json) {
             parse_forecast(json);
+            if (g_owm_data.valid) {
+                g_owm_diag_stage = 8u;
+                if (g_owm_diag_err <= 0) g_owm_diag_err = 200;
+                diag_uart("OWM: forecast OK - donnees valides");
+            } else {
+                g_owm_diag_stage = 9u;
+                g_owm_diag_err = -7;
+                diag_uart("OWM: reponse recue mais JSON invalide");
+            }
+        } else {
+            g_owm_diag_stage = 7u;
+            g_owm_diag_err = -8;
+            diag_uart("OWM: pas de reponse HTTP ");
         }
+
+        /* Trace finale de l'etat */
+        {
+            char hb[80];
+            snprintf(hb, sizeof(hb),
+                     "[METEO] resultat: stage=%u err=%ld valid=%u. Prochaine req dans %lus\r\n",
+                     (unsigned)g_owm_diag_stage, (long)g_owm_diag_err,
+                     (unsigned)g_owm_data.valid,
+                     (unsigned long)(OWM_REFRESH_MS / 1000UL));
+            HAL_UART_Transmit(&huart1, (uint8_t *)hb, (uint16_t)strlen(hb), 200);
+        }
+
         /* Si erreur réseau : on conserve les dernières données affichées
            (g_owm_data.valid reste à 1 si des données ont déjà été reçues). */
 

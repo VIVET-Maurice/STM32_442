@@ -1,53 +1,5 @@
 /* USER CODE BEGIN Header */
-/**
-  ******************************************************************************
-  * @file    freertos.c
-  * @brief   Station météo – STM32F746G-Discovery
-  *
-  * Capteurs
-  *   • BME280  : température / humidité / pression  (I²C1 – PB8/PB9)
-  *   • Anémomètre YGC-FS-KV-A1 : sortie 4-20 mA    (ADC3_IN8 – PF10)
-  *   • Girouette 4-20 mA                             (ADC1_IN0 – PA0)
-  *
-  * ─────────────────────────────────────────────────────────────────────────
-  * BRANCHEMENT
-  * ─────────────────────────────────────────────────────────────────────────
-  *  BME280
-  *    GND → GND Discovery          3V3 → 3V3 Discovery
-  *    SDA → PB9 (I2C1_SDA)         SCL → PB8 (I2C1_SCL)
-  *    ADR → GND  (adresse 0x76)    CSB → 3V3  (force I²C)
-  *
-  *  Anémomètre YGC-FS-KV-A1  (alimentation externe 12-24 V)
-  *    VCC     → +12-24 V externe
-  *    GND     → GND commun (externe ET Discovery – OBLIGATOIRE)
-  *    Output+ → résistance 150 Ω → PF10 (ADC3_IN8)
-  *    Output- → GND Discovery
-  *    Conversion : 4 mA → 0.6 V → 0 m/s  /  20 mA → 3.0 V → WIND_MAX m/s
-  *
-  *  Girouette  (alimentation externe 12-24 V, sortie 4-20 mA supposée)
-  *    VCC     → +12-24 V externe
-  *    GND     → GND commun
-  *    Output+ → résistance 150 Ω → PA0 (ADC1_IN0)
-  *    Output- → GND Discovery
-  *    Conversion : 4 mA → 0° / 20 mA → 360°
-  *
-  * ─────────────────────────────────────────────────────────────────────────
-  * DISPOSITION LCD  480 × 272
-  * ─────────────────────────────────────────────────────────────────────────
-  *  y=  0 ┌────────────────────────────────────────────────────────────────┐
-  *        │  HEADER : heure numérique  |  date + calendrier  |  horloge   │
-  *  y= 64 ├──────────────────────────────────────────────────────────────-─┤
-  *        │  TEMP °C  │  HUMIDITÉ %  │  PRESSION hPa  │  VENT m/s  │ DIR  │
-  *        │  valeur   │   valeur     │    valeur       │   valeur   │ rose │
-  *        │  tendance │   tendance   │    tendance     │  tendance  │      │
-  *  y=160 ├────────────────────────────────────────────────────────────────┤
-  *        │  graphe T │  graphe H    │    graphe P     │  graphe W  │g.dir │
-  *  y=272 └────────────────────────────────────────────────────────────────┘
-  *
-  *  5 colonnes de 96 px chacune (480 / 5 = 96)
-  * ─────────────────────────────────────────────────────────────────────────
-  ******************************************************************************
-  */
+
 /* USER CODE END Header */
 
 /* Includes ------------------------------------------------------------------*/
@@ -67,6 +19,8 @@
 #include "math.h"
 #include "stm32f7xx_hal.h"
 #include "meteo.h"   /* Station météo OpenWeatherMap */
+#include "usart.h"   /* UART traces sur ST-Link VCP (COM16) */
+extern volatile uint8_t g_diag_running;
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -175,8 +129,7 @@ extern ADC_HandleTypeDef hadc1;
 extern ADC_HandleTypeDef hadc3;
 extern I2C_HandleTypeDef hi2c1;
 extern RTC_HandleTypeDef hrtc;
-
-
+extern UART_HandleTypeDef huart1;
 /* USER CODE END Variables */
 osThreadId taskHeartbeatHandle;
 osThreadId taskBMEHandle;
@@ -285,11 +238,11 @@ void MX_FREERTOS_Init(void) {
 
   /* Create the thread(s) */
   /* definition and creation of taskHeartbeat */
-  osThreadDef(taskHeartbeat, TaskHeartbeat_fn, osPriorityIdle, 0, 256);
+  osThreadDef(taskHeartbeat, TaskHeartbeat_fn, osPriorityBelowNormal, 0, 256);
   taskHeartbeatHandle = osThreadCreate(osThread(taskHeartbeat), NULL);
 
   /* definition and creation of taskBME */
-  osThreadDef(taskBME, TaskBME280_fn, osPriorityNormal, 0, 1024);
+  osThreadDef(taskBME, TaskBME280_fn, osPriorityNormal, 0, 256);
   taskBMEHandle = osThreadCreate(osThread(taskBME), NULL);
 
   /* definition and creation of taskDisplay */
@@ -297,7 +250,7 @@ void MX_FREERTOS_Init(void) {
   taskDisplayHandle = osThreadCreate(osThread(taskDisplay), NULL);
 
   /* definition and creation of taskWind */
-  osThreadDef(taskWind, TaskWind_fn, osPriorityNormal, 0, 512);
+  osThreadDef(taskWind, TaskWind_fn, osPriorityNormal, 0, 256);
   taskWindHandle = osThreadCreate(osThread(taskWind), NULL);
 
   /* definition and creation of taskMeteo */
@@ -305,7 +258,31 @@ void MX_FREERTOS_Init(void) {
   taskMeteoHandle = osThreadCreate(osThread(taskMeteo), NULL);
 
   /* USER CODE BEGIN RTOS_THREADS */
-  /* Tâche météo OWM : stack 2048 mots (buffer HTTP 10 Ko + JSON parsing) */
+  {
+    const char *ok = "[BOOT] FreeRTOS tasks OK\r\n";
+    const char *errMeteo = "[BOOT][ERR] TaskMeteo creation failed (heap?)\r\n";
+    const char *errDisplay = "[BOOT][ERR] TaskDisplay creation failed (heap?)\r\n";
+    const char *errHeartbeat = "[BOOT][ERR] TaskHeartbeat creation failed (heap?)\r\n";
+
+    if (taskHeartbeatHandle == NULL) {
+      g_owm_diag_stage = 0u;
+      g_owm_diag_err = -101;
+      HAL_UART_Transmit(&huart1, (uint8_t*)errHeartbeat, (uint16_t)strlen(errHeartbeat), 100);
+    }
+    if (taskDisplayHandle == NULL) {
+      g_owm_diag_stage = 0u;
+      g_owm_diag_err = -102;
+      HAL_UART_Transmit(&huart1, (uint8_t*)errDisplay, (uint16_t)strlen(errDisplay), 100);
+    }
+    if (taskMeteoHandle == NULL) {
+      g_owm_diag_stage = 0u;
+      g_owm_diag_err = -103;
+      HAL_UART_Transmit(&huart1, (uint8_t*)errMeteo, (uint16_t)strlen(errMeteo), 100);
+    }
+    if ((taskHeartbeatHandle != NULL) && (taskDisplayHandle != NULL) && (taskMeteoHandle != NULL)) {
+      HAL_UART_Transmit(&huart1, (uint8_t*)ok, (uint16_t)strlen(ok), 100);
+    }
+  }
 // osThreadDef(taskMeteo, TaskMeteo_fn, osPriorityBelowNormal, 0, 2048);
 // taskMeteoHandle = osThreadCreate(osThread(taskMeteo), NULL);
   /* USER CODE END RTOS_THREADS */
@@ -440,14 +417,16 @@ void TaskDisplay_fn(void const * argument)
 	  LCD_DrawWindRose(wind.wind_dir, COL_DIR);
 
 	  if (g_owm_data.valid) {
-		  /* Données OWM disponibles → affiche prévisions dans la zone basse */
+		  /* Données OWM disponibles -> affiche prévisions dans la zone basse */
 		  Meteo_DisplayForecast();
-	  } else if (hist_cnt >= 2u) {
-		  /* Pas encore de connexion internet → affiche les graphes locaux */
-		  LCD_UpdateGraphs();
+	  } else if (!g_diag_running) {
+		  /* Zone basse reservee a la meteo internet: affiche etat de connexion */
+		  Meteo_DisplayStatus();
 	  }
 
 	  osMutexRelease(MutexLCDHandle);
+
+	  /* (trace [RUN] capteurs supprimee - suivi reseau via [DIAG]/[METEO] sur COM16) */
 
 	  osDelayUntil(&xLastWakeTime, pdMS_TO_TICKS(500));
   }
@@ -801,13 +780,11 @@ static void LCD_GraphChannel(const float *data, uint8_t cnt,
 /* ─── LCD_UpdateGraphs ───────────────────────────────────────────────────── */
 static void LCD_UpdateGraphs(void)
 {
-	/*
     LCD_GraphChannel(hist_temp,  hist_cnt, PNL_W * 0u, COL_TEMP);
     LCD_GraphChannel(hist_hum,   hist_cnt, PNL_W * 1u, COL_HUM);
     LCD_GraphChannel(hist_press, hist_cnt, PNL_W * 2u, COL_PRESS);
     LCD_GraphChannel(hist_wind,  hist_cnt, PNL_W * 3u, COL_WIND);
     LCD_GraphChannel(hist_dir,   hist_cnt, PNL_W * 4u, COL_DIR);
-*/
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════

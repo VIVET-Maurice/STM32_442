@@ -83,25 +83,12 @@ flowchart LR
   E --> F[Trame UDP JSON]
 ```
 
-## Protocole Modbus RTU (girouette)
-
-La girouette communique sur bus RS485 half-duplex avec le protocole Modbus RTU (Function Code 03). La tâche `TaskWind` émet une requête de lecture toutes les 2 secondes et reçoit la direction en dixièmes de degré :
-
-```text
-Requête  : [ID] [03] [00 00] [00 01] [CRC_L][CRC_H]
-Réponse  : [ID] [03] [02] [DIR_H][DIR_L] [CRC_L][CRC_H]
-Direction: raw / 10.0  →  0.0° à 360.0°
-```
-
-Le CRC-16 Modbus (polynôme 0xA001, init 0xFFFF) est recalculé dynamiquement avant chaque envoi.
-
 ## Limitations actuelles et évolutions possibles
 
+*   **Incompatibilité de la girouette :** faute de documentation et d'informations sur les branchements, et malgré l'utilisation du bus, la girouette n'a pas pu être intégrée à la station.
 *   **Adresse IP distante codée en dur :** L'adresse IP de la carte réceptrice est définie à la compilation dans `RECEIVER_IP`. Elle doit être adaptée manuellement à chaque déploiement.
 *   **Absence de DHCP :** Les deux cartes utilisent des adresses IP statiques, ce qui présente un risque de conflit sur le réseau local si une autre machine utilise la même adresse.
-*   **Adresse Modbus de la girouette :** En l'absence de connaissance préalable de l'adresse Modbus, la tâche scanne les IDs 1 à 3 en séquence. Cette approche est acceptable en mise en service mais devrait être remplacée par un ID fixé et mémorisé en Flash en production.
-*   **Direction du vent sans archivage Ethernet :** La direction est mesurée localement sur la carte émettrice mais n'est pas encore intégrée à la trame JSON envoyée à la carte réceptrice.
-*   **Évolutions possibles :** intégrer un client DHCP, ajouter la direction du vent dans la trame réseau, implémenter un archivage sur carte SD des séries temporelles.
+*   **Évolutions possibles :** intégrer la girouette, intégrer un client DHCP, ajouter la direction du vent dans la trame réseau, implémenter un archivage sur carte SD des séries temporelles.
 
 ## Références
 
